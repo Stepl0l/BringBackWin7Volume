@@ -10,40 +10,37 @@ the one from Windows 7 with a vertical slider for each app.
   Windows.
 - It uses about 14 MB of memory.
 
-## Usage
+![Before and after](before-after.png)
 
-Download `SpeakerClick.exe` and run it. There is no installer and no window: it just
-starts working after a few seconds.
+## Install
 
-The app isn't code-signed, so Windows may show a SmartScreen warning the first time you
-run it.
-
-## Start it at sign-in
-
-Save `SpeakerClick.exe` somewhere permanent, set the path in the first line, and run this
-in PowerShell:
+Open PowerShell (press Start and type `powershell`), paste this line and press Enter:
 
 ```powershell
-$app = "$HOME\Documents\SpeakerClick\SpeakerClick.exe"
-
-$action = New-ScheduledTaskAction -Execute "`"$app`""
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit ([TimeSpan]::Zero)
-Register-ScheduledTask -TaskName "Speaker opens volume mixer" -Action $action -Trigger $trigger -Settings $settings
-Start-ScheduledTask -TaskName "Speaker opens volume mixer"
+irm https://raw.githubusercontent.com/Stepl0l/BringBackWin7Volume/main/install.ps1 | iex
 ```
 
-It does not need administrator rights.
+That's it. It starts right away, and again every time you sign in. It does not need administrator rights. Run the same line again to update.
 
-## Remove it
+The line downloads [install.ps1](install.ps1) from this repo and runs it, so you can read
+it first. It puts `SpeakerClick.exe` in `%LOCALAPPDATA%\Programs\BringBackWin7Volume` and adds a
+scheduled task that starts it.
+
+If you downloaded this repo as a ZIP instead, extract it, open PowerShell in that folder
+and run `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
+
+## Uninstall
 
 ```powershell
-Stop-ScheduledTask -TaskName "Speaker opens volume mixer"
-Unregister-ScheduledTask -TaskName "Speaker opens volume mixer"
+irm https://raw.githubusercontent.com/Stepl0l/BringBackWin7Volume/main/uninstall.ps1 | iex
 ```
 
-Then delete the file. If you started it by hand, end `SpeakerClick.exe` in Task Manager.
+## Run it without installing
+
+Download `SpeakerClick.exe` and run it. There is no window: it just starts working after a few
+seconds. To stop it, end it in Task Manager.
+
+The app isn't code-signed, so Windows may show a SmartScreen warning.
 
 ## Build from source
 

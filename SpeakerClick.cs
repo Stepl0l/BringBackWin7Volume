@@ -9,6 +9,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -17,6 +18,7 @@ static class SpeakerClick
 {
     // How the speaker button's name starts. Change this if Windows is not in English.
     const string SpeakerName = "Volume";
+    const int LookupSeconds = 30, RetrySeconds = 3;
 
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
@@ -61,23 +63,24 @@ static class SpeakerClick
     static bool pressed;
     static int ticks;
 
-    static readonly object gate = new object();
-    static IntPtr taskbar;
-    static RECT speaker;        // Relative to the taskbar window.
-    static bool speakerKnown;
+    // The speaker's edges, measured from the right end of the taskbar. The last known
+    // position is kept when a lookup finds nothing.
+    class Span { public int Left, Right; }
+    static volatile Span speaker;
 
     // Only touched on the main thread. Holding on to it also keeps Windows from
     // giving its process number to another program.
     static Process mixer;
 
     [MTAThread]
-    static void Main()
+    static void Main(string[] arguments)
     {
+        SetProcessDpiAwarenessContext(new IntPtr(-4));
+        if (arguments.Length > 0 && arguments[0] == "--find") { PrintSpeaker(); return; }
         bool first;
         using (new Mutex(true, "Local\\SpeakerClick", out first))
         {
             if (!first) return;
-            SetProcessDpiAwarenessContext(new IntPtr(-4));
             mainThread = GetCurrentThreadId();
             hookProc = OnMouse;
             StartThread(TrackSpeaker);
@@ -153,18 +156,13 @@ static class SpeakerClick
 
     static bool OverSpeaker(POINT point)
     {
-        IntPtr bar; RECT button;
-        lock (gate)
-        {
-            if (!speakerKnown) return false;
-            bar = taskbar;
-            button = speaker;
-        }
+        Span button = speaker;
+        IntPtr bar = FindWindow("Shell_TrayWnd", null);
         RECT area;
         // The last check fails when something else covers the taskbar at this spot.
-        return GetWindowRect(bar, out area)
-            && point.X >= area.Left + button.Left && point.X < area.Left + button.Right
-            && point.Y >= area.Top + button.Top && point.Y < area.Top + button.Bottom
+        return button != null && GetWindowRect(bar, out area)
+            && point.X >= area.Right - button.Left && point.X < area.Right - button.Right
+            && point.Y >= area.Top && point.Y < area.Bottom
             && GetAncestor(WindowFromPoint(point), 2) == bar;
     }
 
@@ -219,8 +217,9 @@ static class SpeakerClick
         while (clock.ElapsedMilliseconds < 3000 && settled < 10)
         {
             IntPtr window = MixerWindow(id);
-            IntPtr bar; RECT size, area, button;
-            lock (gate) { bar = taskbar; button = speaker; }
+            IntPtr bar = FindWindow("Shell_TrayWnd", null);
+            Span button = speaker;
+            RECT size, area;
             var info = new MONITORINFO();
             info.Size = Marshal.SizeOf(typeof(MONITORINFO));
             if (window == IntPtr.Zero && settled > 0) return;   // Closed again already.
@@ -229,7 +228,7 @@ static class SpeakerClick
             {
                 RECT screen = info.Monitor;
                 int width = size.Right - size.Left, height = size.Bottom - size.Top;
-                int center = area.Left + (button.Left + button.Right) / 2;
+                int center = area.Right - (button.Left + button.Right) / 2;
                 int x = Math.Max(screen.Left, Math.Min(center - width / 2, screen.Right - width));
                 bool barOnTop = area.Top + area.Bottom < screen.Top + screen.Bottom;
                 int y = barOnTop ? area.Bottom : area.Top - height;
@@ -244,52 +243,41 @@ static class SpeakerClick
         }
     }
 
-    // Follows the speaker button, which moves when the clock or other icons change width.
+    // The speaker moves a little when the clock gets wider or narrower.
     static void TrackSpeaker()
     {
-        var automation = (IUIAutomation)new CUIAutomation();
-        IntPtr isButton;
-        automation.CreatePropertyCondition(UIA_ControlType, UIA_Button, out isButton);
-        IUIAutomationElement button = null;
         while (true)
         {
             bool found = false;
             try
             {
-                IntPtr bar = FindWindow("Shell_TrayWnd", null);
-                if (button != null && (bar != taskbar || !IsSpeaker(button))) Release(ref button);
-                if (button == null && bar != IntPtr.Zero) button = FindSpeaker(automation, isButton, bar);
-                RECT area;
-                if (button != null && GetWindowRect(bar, out area))
+                string[] part = AskFinder().Trim().Split(' ');
+                if (part.Length == 2)
                 {
-                    object bounds;
-                    button.GetCurrentPropertyValue(UIA_BoundingRectangle, out bounds);
-                    var box = (double[])bounds;   // Left, top, width, height.
-                    if (box[2] > 0 && box[3] > 0)
-                    {
-                        lock (gate)
-                        {
-                            taskbar = bar;
-                            speaker.Left = (int)box[0] - area.Left;
-                            speaker.Top = (int)box[1] - area.Top;
-                            speaker.Right = (int)(box[0] + box[2]) - area.Left;
-                            speaker.Bottom = (int)(box[1] + box[3]) - area.Top;
-                            speakerKnown = true;
-                        }
-                        found = true;
-                    }
+                    speaker = new Span { Left = int.Parse(part[0]), Right = int.Parse(part[1]) };
+                    found = true;
                 }
             }
-            catch (Exception) { Release(ref button); }   // Explorer restarted or the button was rebuilt.
-            if (!found) lock (gate) speakerKnown = false;
-            Thread.Sleep(found ? 1000 : 3000);
+            catch (Exception) { }   // Try again shortly.
+            Thread.Sleep((found ? LookupSeconds : RetrySeconds) * 1000);
         }
     }
 
-    static void Release(ref IUIAutomationElement element)
+    // Asking where a taskbar button is happens in a separate copy of this program that exits
+    // right after. Windows sometimes reports an empty taskbar to programs that stay connected
+    // to it, and this also keeps the memory use down.
+    static string AskFinder()
     {
-        if (element != null) Marshal.ReleaseComObject(element);
-        element = null;
+        var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--find");
+        start.UseShellExecute = false;
+        start.RedirectStandardOutput = true;
+        using (Process finder = Process.Start(start))
+        {
+            var answer = finder.StandardOutput.ReadToEndAsync();
+            if (finder.WaitForExit(10000)) return answer.Result;
+            finder.Kill();
+            return "";
+        }
     }
 
     static bool IsSpeaker(IUIAutomationElement element)
@@ -301,29 +289,31 @@ static class SpeakerClick
         return ((string)name).StartsWith(SpeakerName, StringComparison.OrdinalIgnoreCase);
     }
 
-    static IUIAutomationElement FindSpeaker(IUIAutomation automation, IntPtr isButton, IntPtr bar)
+    // Runs in the short-lived copy: prints the speaker button's edges.
+    static void PrintSpeaker()
     {
-        IUIAutomationElement root = null;
-        IUIAutomationElementArray buttons = null;
-        try
+        IntPtr bar = FindWindow("Shell_TrayWnd", null);
+        RECT area;
+        if (!GetWindowRect(bar, out area)) return;
+        var automation = (IUIAutomation)new CUIAutomation();
+        IntPtr isButton;
+        IUIAutomationElement root;
+        IUIAutomationElementArray buttons;
+        automation.CreatePropertyCondition(UIA_ControlType, UIA_Button, out isButton);
+        automation.ElementFromHandle(bar, out root);
+        root.FindAll(TreeScope_Descendants, isButton, out buttons);
+        int count;
+        buttons.GetLength(out count);
+        for (int i = 0; i < count; i++)
         {
-            automation.ElementFromHandle(bar, out root);
-            root.FindAll(TreeScope_Descendants, isButton, out buttons);
-            int count;
-            buttons.GetLength(out count);
-            for (int i = 0; i < count; i++)
-            {
-                IUIAutomationElement button;
-                buttons.GetElement(i, out button);
-                if (IsSpeaker(button)) return button;
-                Marshal.ReleaseComObject(button);
-            }
-            return null;
-        }
-        finally
-        {
-            if (buttons != null) Marshal.ReleaseComObject(buttons);
-            if (root != null) Marshal.ReleaseComObject(root);
+            IUIAutomationElement button;
+            buttons.GetElement(i, out button);
+            if (!IsSpeaker(button)) continue;
+            object bounds;
+            button.GetCurrentPropertyValue(UIA_BoundingRectangle, out bounds);
+            var box = (double[])bounds;   // Left, top, width, height.
+            if (box[2] > 0) Console.WriteLine("{0} {1}", area.Right - (int)box[0], area.Right - (int)(box[0] + box[2]));
+            return;
         }
     }
 
